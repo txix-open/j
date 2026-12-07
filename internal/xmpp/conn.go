@@ -187,7 +187,9 @@ func Dial(
 	if wsErr != nil {
 		// BOSH fallback: if WebSocket dial failed and we have a BOSH URL, try BOSH.
 		if cfg.bosh != "" {
-			log.Printf("j: %s: websocket dial %s failed (%v), falling back to BOSH %s", room, wsURL, wsErr, cfg.bosh)
+			if debug {
+				log.Printf("j: %s: websocket dial %s failed (%v), falling back to BOSH %s", room, wsURL, wsErr, cfg.bosh)
+			}
 			conn, err := dialBOSH(ctx, host, room, debug, cfg, httpClient)
 			return conn, httpClient, err
 		}
@@ -468,8 +470,10 @@ func (c *Conn) keepaliveLoop() {
 			return
 		case <-time.After(ackWait):
 			// No ack within the window — the websocket is wedged.
-			log.Printf("j: %s: keepalive: no stream-management ack within %s (last stanza %s ago) - killing connection",
-				c.room, ackWait, c.idleFor())
+			if c.debug {
+				log.Printf("j: %s: keepalive: no stream-management ack within %s (last stanza %s ago) - killing connection",
+					c.room, ackWait, c.idleFor())
+			}
 			// Shut it down so writers fail fast and Prosody sees the
 			// underlying TCP go away (which prompts MUC cleanup on
 			// the server side instead of waiting for its own idle
@@ -516,7 +520,9 @@ func (c *Conn) send(s string) error {
 		fmt.Fprintf(os.Stderr, "[xmpp] -> %s\n", s)
 	}
 	if err := c.tr.Send([]byte(s)); err != nil {
-		log.Printf("j: %s: send failed after %s of silence: %v (stanza: %.120s)", c.room, c.idleFor(), err, s)
+		if c.debug {
+			log.Printf("j: %s: send failed after %s of silence: %v (stanza: %.120s)", c.room, c.idleFor(), err, s)
+		}
 		c.markClosed()
 		return err
 	}
@@ -553,7 +559,9 @@ func (c *Conn) readLoop() {
 				return
 			default:
 			}
-			log.Printf("j: %s: read loop died after %s of silence: %v", c.room, c.idleFor(), describeReadErr(err))
+			if c.debug {
+				log.Printf("j: %s: read loop died after %s of silence: %v", c.room, c.idleFor(), describeReadErr(err))
+			}
 			return
 		}
 		c.lastRecv.Store(time.Now().UnixNano())
@@ -1515,7 +1523,7 @@ func (bt *boshTransport) extractAndQueue(data []byte) {
 
 func (bt *boshTransport) pollLoop() {
 	const (
-		maxPollFailures = 5
+		maxPollFailures = 10
 		pollBackoffMax  = 5 * time.Second
 	)
 
@@ -1535,8 +1543,10 @@ func (bt *boshTransport) pollLoop() {
 		elapsed := time.Since(start).Truncate(100 * time.Millisecond)
 		if err != nil {
 			failures++
-			log.Printf("j: %s: bosh poll failed (rid %d, sid %s, took %s, failure %d/%d): %v",
-				bt.room, rid, bt.sid, elapsed, failures, maxPollFailures, err)
+			if bt.debug {
+				log.Printf("j: %s: bosh poll failed (rid %d, sid %s, took %s, failure %d/%d): %v",
+					bt.room, rid, bt.sid, elapsed, failures, maxPollFailures, err)
+			}
 			if failures >= maxPollFailures {
 				bt.once.Do(func() { close(bt.closed) })
 				return
@@ -1558,8 +1568,10 @@ func (bt *boshTransport) pollLoop() {
 		failures = 0
 		// Check for terminate
 		if strings.Contains(string(respData), `type="terminate"`) || strings.Contains(string(respData), `type='terminate'`) {
-			log.Printf("j: %s: bosh server terminated session (rid %d, sid %s, took %s): %.500s",
-				bt.room, rid, bt.sid, elapsed, respData)
+			if bt.debug {
+				log.Printf("j: %s: bosh server terminated session (rid %d, sid %s, took %s): %.500s",
+					bt.room, rid, bt.sid, elapsed, respData)
+			}
 			bt.once.Do(func() { close(bt.closed) })
 			return
 		}
@@ -1606,7 +1618,9 @@ func (bt *boshTransport) Close() error {
 	bt.once.Do(func() { close(bt.closed) })
 	// Logged so a dump can tell our own shutdown terminate apart from a
 	// server-initiated one: this line precedes the client terminate POST.
-	log.Printf("j: %s: bosh: sending client terminate (sid %s)", bt.room, bt.sid)
+	if bt.debug {
+		log.Printf("j: %s: bosh: sending client terminate (sid %s)", bt.room, bt.sid)
+	}
 	// Send terminate
 	bt.mu.Lock()
 	defer bt.mu.Unlock()

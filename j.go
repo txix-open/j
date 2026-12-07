@@ -171,6 +171,7 @@ type Session struct {
 
 	room       string
 	httpClient *http.Client
+	debug      bool
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -571,17 +572,21 @@ func (s *Session) Rejoin(ctx context.Context, nick string) error {
 	s.bridgeMu.Unlock()
 
 	if err := s.Conn.LeaveMUCWait(s.room, 5*time.Second); err != nil {
-		log.Printf("j: rejoin leave-muc failed: %v (fire-and-forget)", err)
+		if s.debug {
+			log.Printf("j: rejoin leave-muc failed: %v (fire-and-forget)", err)
+		}
 		_ = s.Conn.LeaveMUC(s.room)
 		time.Sleep(200 * time.Millisecond)
-	} else {
+	} else if s.debug {
 		log.Printf("j: rejoin leave-muc ok for room %s", s.room)
 	}
 
 	if nick == "" {
 		nick = s.Conn.Nick()
 	}
-	log.Printf("j: rejoin joining room %s as %s", s.room, nick)
+	if s.debug {
+		log.Printf("j: rejoin joining room %s as %s", s.room, nick)
+	}
 	return s.Conn.JoinMUC(ctx, s.room, nick)
 }
 
@@ -689,10 +694,12 @@ func (s *Session) Close() error {
 			// reports with concrete handshake outcomes; then fall back to
 			// fire-and-forget + short grace so we don't regress hard if
 			// the server is wedged.
-			log.Printf("j: leave-muc handshake failed for room %s: %v (falling back to fire-and-forget)", s.room, err)
+			if s.debug {
+				log.Printf("j: leave-muc handshake failed for room %s: %v (falling back to fire-and-forget)", s.room, err)
+			}
 			_ = s.Conn.LeaveMUC(s.room)
 			time.Sleep(200 * time.Millisecond)
-		} else {
+		} else if s.debug {
 			log.Printf("j: leave-muc handshake ok for room %s", s.room)
 		}
 	}
@@ -738,6 +745,7 @@ func JoinMUC(ctx context.Context, cfg Config) (*Session, error) {
 		Conn:       conn,
 		room:       cfg.Room,
 		httpClient: httpClient,
+		debug:      cfg.Debug,
 		closed:     make(chan struct{}),
 	}, nil
 }
@@ -786,6 +794,7 @@ func Join(ctx context.Context, cfg Config) (*Session, error) {
 		Conn:       conn,
 		room:       cfg.Room,
 		httpClient: httpClient,
+		debug:      cfg.Debug,
 		closed:     make(chan struct{}),
 	}
 
