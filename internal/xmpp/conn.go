@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"net/http"
 	"os"
@@ -86,6 +87,10 @@ type Conn struct {
 	sourceEvents chan jingle.SourceEvent
 	closed       chan struct{}
 	closeOnce    sync.Once
+	// lastRecv is the unix-nano time of the last stanza read off the wire.
+	// Death logs report the silence gap before a break to tell a
+	// server-initiated shutdown from an idle-timeout kill.
+	lastRecv atomic.Int64
 
 	// waitMu protects the per-stanza waiter maps below.
 	waitMu sync.Mutex
@@ -182,6 +187,7 @@ func Dial(
 	if wsErr != nil {
 		// BOSH fallback: if WebSocket dial failed and we have a BOSH URL, try BOSH.
 		if cfg.bosh != "" {
+			log.Printf("j: %s: websocket dial %s failed (%v), falling back to BOSH %s", room, wsURL, wsErr, cfg.bosh)
 			conn, err := dialBOSH(ctx, host, room, debug, cfg, httpClient)
 			return conn, httpClient, err
 		}
@@ -204,6 +210,8 @@ func Dial(
 		closed:        make(chan struct{}),
 		iqWaiters:     make(map[string]chan string),
 	}
+
+	c.lastRecv.Store(time.Now().UnixNano())
 
 	if err := c.auth(ctx); err != nil {
 		_ = ws.Close(websocket.StatusInternalError, "")
@@ -248,9 +256,14 @@ func fetchConfig(ctx context.Context, host string, client *http.Client) jitsiCon
 		return cfg
 	}
 	defer func() { _ = resp.Body.Close() }()
-	buf := make([]byte, 64*1024)
-	n, _ := resp.Body.Read(buf)
-	body := string(buf[:n])
+
+	// A single Read may return a short body (config.js exceeds one TCP segment),
+	// silently dropping fields located late in the file; read it all, capped.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return cfg
+	}
+	body := string(data)
 	if v := extractStringField(body, "domain"); v != "" {
 		cfg.xmppDomain = v
 	}
@@ -448,11 +461,15 @@ func (c *Conn) keepaliveLoop() {
 
 		select {
 		case <-w:
-			// Ack received; loop and wait for the next tick.
+			if c.debug {
+				log.Printf("j: %s: keepalive: ack ok (last stanza %s ago)", c.room, c.idleFor())
+			}
 		case <-c.closed:
 			return
 		case <-time.After(ackWait):
 			// No ack within the window — the websocket is wedged.
+			log.Printf("j: %s: keepalive: no stream-management ack within %s (last stanza %s ago) - killing connection",
+				c.room, ackWait, c.idleFor())
 			// Shut it down so writers fail fast and Prosody sees the
 			// underlying TCP go away (which prompts MUC cleanup on
 			// the server side instead of waiting for its own idle
@@ -480,6 +497,13 @@ func (c *Conn) markClosed() {
 	c.closeOnce.Do(func() { close(c.closed) })
 }
 
+// idleFor reports how long no stanza has arrived on the wire. Death logs use
+// it to tell a server-initiated shutdown (traffic was recent) from an
+// idle-timeout kill (long silence before the break).
+func (c *Conn) idleFor() time.Duration {
+	return time.Since(time.Unix(0, c.lastRecv.Load()))
+}
+
 func (c *Conn) send(s string) error {
 	select {
 	case <-c.closed:
@@ -492,6 +516,7 @@ func (c *Conn) send(s string) error {
 		fmt.Fprintf(os.Stderr, "[xmpp] -> %s\n", s)
 	}
 	if err := c.tr.Send([]byte(s)); err != nil {
+		log.Printf("j: %s: send failed after %s of silence: %v (stanza: %.120s)", c.room, c.idleFor(), err, s)
 		c.markClosed()
 		return err
 	}
@@ -520,8 +545,18 @@ func (c *Conn) readLoop() {
 		}
 		msg, err := c.readOne(context.Background())
 		if err != nil {
+			// A local shutdown (Close, keepalive kill, failed send) already
+			// marked the connection closed and logged its own reason; only an
+			// unexpected break gets the death log here.
+			select {
+			case <-c.closed:
+				return
+			default:
+			}
+			log.Printf("j: %s: read loop died after %s of silence: %v", c.room, c.idleFor(), describeReadErr(err))
 			return
 		}
+		c.lastRecv.Store(time.Now().UnixNano())
 		if c.debug {
 			fmt.Fprintf(os.Stderr, "[xmpp:loop] <- %s\n", msg)
 		}
@@ -1378,6 +1413,8 @@ func xmlEscape(s string) string {
 type boshTransport struct {
 	url    string
 	client *http.Client
+	room   string
+	debug  bool
 	sid    string
 	rid    atomic.Int64
 	mu     sync.Mutex
@@ -1386,10 +1423,12 @@ type boshTransport struct {
 	once   sync.Once
 }
 
-func newBOSHTransport(boshURL string, client *http.Client) *boshTransport {
+func newBOSHTransport(boshURL string, client *http.Client, room string, debug bool) *boshTransport {
 	bt := &boshTransport{
 		url:    boshURL,
 		client: client,
+		room:   room,
+		debug:  debug,
 		inbox:  make(chan []byte, 64),
 		closed: make(chan struct{}),
 	}
@@ -1475,6 +1514,12 @@ func (bt *boshTransport) extractAndQueue(data []byte) {
 }
 
 func (bt *boshTransport) pollLoop() {
+	const (
+		maxPollFailures = 5
+		pollBackoffMax  = 5 * time.Second
+	)
+
+	failures := 0
 	for {
 		select {
 		case <-bt.closed:
@@ -1485,15 +1530,42 @@ func (bt *boshTransport) pollLoop() {
 		body := fmt.Sprintf(
 			`<body rid="%d" sid="%s" xmlns="http://jabber.org/protocol/httpbind"/>`,
 			rid, bt.sid)
+		start := time.Now()
 		respData, err := bt.post(body)
+		elapsed := time.Since(start).Truncate(100 * time.Millisecond)
 		if err != nil {
+			failures++
+			log.Printf("j: %s: bosh poll failed (rid %d, sid %s, took %s, failure %d/%d): %v",
+				bt.room, rid, bt.sid, elapsed, failures, maxPollFailures, err)
+			if failures >= maxPollFailures {
+				bt.once.Do(func() { close(bt.closed) })
+				return
+			}
+			// A failed poll does not kill the BOSH session: a transient HTTP
+			// failure (e.g. nginx 504 on a held empty poll), a TCP reset on
+			// one request — the session on the server stays alive and queued
+			// stanzas are delivered on the next poll. Re-poll with a fresh
+			// rid, like Strophe does; only a server terminate or repeated
+			// failures end the session.
+			delay := min(time.Second<<(failures-1), pollBackoffMax)
+			select {
+			case <-bt.closed:
+				return
+			case <-time.After(delay):
+			}
+			continue
+		}
+		failures = 0
+		// Check for terminate
+		if strings.Contains(string(respData), `type="terminate"`) || strings.Contains(string(respData), `type='terminate'`) {
+			log.Printf("j: %s: bosh server terminated session (rid %d, sid %s, took %s): %.500s",
+				bt.room, rid, bt.sid, elapsed, respData)
 			bt.once.Do(func() { close(bt.closed) })
 			return
 		}
-		// Check for terminate
-		if strings.Contains(string(respData), `type="terminate"`) || strings.Contains(string(respData), `type='terminate'`) {
-			bt.once.Do(func() { close(bt.closed) })
-			return
+		if bt.debug {
+			log.Printf("j: %s: bosh poll ok (rid %d, sid %s, took %s, %d bytes)",
+				bt.room, rid, bt.sid, elapsed, len(respData))
 		}
 		bt.extractAndQueue(respData)
 	}
@@ -1532,6 +1604,9 @@ func (bt *boshTransport) Recv(ctx context.Context) ([]byte, error) {
 
 func (bt *boshTransport) Close() error {
 	bt.once.Do(func() { close(bt.closed) })
+	// Logged so a dump can tell our own shutdown terminate apart from a
+	// server-initiated one: this line precedes the client terminate POST.
+	log.Printf("j: %s: bosh: sending client terminate (sid %s)", bt.room, bt.sid)
 	// Send terminate
 	bt.mu.Lock()
 	defer bt.mu.Unlock()
@@ -1547,7 +1622,7 @@ func (bt *boshTransport) Close() error {
 func dialBOSH(
 	ctx context.Context, host, room string, debug bool, cfg jitsiConfig, client *http.Client,
 ) (*Conn, error) {
-	bt := newBOSHTransport(cfg.bosh, client)
+	bt := newBOSHTransport(cfg.bosh, client, room, debug)
 	if err := bt.init(cfg.xmppDomain); err != nil {
 		return nil, err
 	}
@@ -1568,6 +1643,8 @@ func dialBOSH(
 		closed:        make(chan struct{}),
 		iqWaiters:     make(map[string]chan string),
 	}
+
+	c.lastRecv.Store(time.Now().UnixNano())
 
 	if err := c.authBOSH(ctx, bt); err != nil {
 		_ = bt.Close()
@@ -1701,4 +1778,15 @@ func splitXMLElements(s string) []string {
 		}
 	}
 	return result
+}
+
+// describeReadErr renders a read error, flagging WebSocket close frames so
+// logs distinguish a peer-initiated shutdown (which carries its status code)
+// from a transport break.
+func describeReadErr(err error) string {
+	var closeErr websocket.CloseError
+	if errors.As(err, &closeErr) {
+		return fmt.Sprintf("%v [websocket close frame, code %d]", err, closeErr.Code)
+	}
+	return err.Error()
 }
