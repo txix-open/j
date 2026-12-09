@@ -2,6 +2,7 @@ package j
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -12,10 +13,16 @@ import (
 	"time"
 
 	"github.com/pion/webrtc/v4"
-	"github.com/zarazaex69/j/internal/colibri"
-	"github.com/zarazaex69/j/internal/jingle"
-	"github.com/zarazaex69/j/internal/peer"
-	"github.com/zarazaex69/j/internal/xmpp"
+	"github.com/txix-open/j/internal/colibri"
+	"github.com/txix-open/j/internal/jingle"
+	"github.com/txix-open/j/internal/peer"
+	"github.com/txix-open/j/internal/xmpp"
+)
+
+var (
+	ErrNotSessionInitiate   = errors.New("stanza is not a jingle session-initiate")
+	ErrNotBridgeJingle      = errors.New("stanza is not a Jicofo (bridge) jingle session-initiate")
+	ErrXmppConnectionClosed = errors.New("xmpp connection closed")
 )
 
 type Config struct {
@@ -47,8 +54,9 @@ type ServerAuthInfo struct {
 
 // Message is an incoming groupchat message.
 type Message struct {
-	From string // nickname of sender (resource part of JID)
-	Body string
+	From    string // nickname of sender (resource part of JID)
+	Body    string
+	Delayed bool // XEP-0059/XEP-0287: досланная история, а не живое сообщение
 }
 
 // Messages returns a channel that delivers incoming groupchat messages.
@@ -57,26 +65,43 @@ func (s *Session) Messages() <-chan Message {
 	out := make(chan Message, 32)
 	go func() {
 		defer close(out)
-		for stanza := range s.Conn.Stanzas() {
-			if !strings.Contains(stanza, "type='groupchat'") && !strings.Contains(stanza, `type="groupchat"`) &&
-				!strings.Contains(stanza, "type='chat'") && !strings.Contains(stanza, `type="chat"`) {
-				continue
+		stanzaCh := s.Conn.Stanzas()
+		for {
+			select {
+			case stanza, ok := <-stanzaCh:
+				if !ok {
+					return
+				}
+				if !strings.Contains(stanza, "type='groupchat'") && !strings.Contains(stanza, `type="groupchat"`) &&
+					!strings.Contains(stanza, "type='chat'") && !strings.Contains(stanza, `type="chat"`) {
+					continue
+				}
+				body := extractTagText(stanza, "body")
+				if body == "" {
+					continue
+				}
+				from := extractAttrAny(stanza, "from")
+				// from = room@conference.host/nick
+				nick := from
+				if i := strings.LastIndex(from, "/"); i != -1 {
+					nick = from[i+1:]
+				}
+				// skip our own echo
+				if nick == s.Conn.Nick() {
+					continue
+				}
+
+				delayed := strings.Contains(stanza, "urn:xmpp:delay") || // XEP-0059 <delay/>
+					strings.Contains(stanza, "urn:xmpp:forward:0") // XEP-0287 <forwarded> (другие конфигурации серверов)
+
+				select {
+				case out <- Message{From: nick, Body: body, Delayed: delayed}:
+				case <-s.closed:
+					return
+				}
+			case <-s.closed:
+				return
 			}
-			body := extractTagText(stanza, "body")
-			if body == "" {
-				continue
-			}
-			from := extractAttrAny(stanza, "from")
-			// from = room@conference.host/nick
-			nick := from
-			if i := strings.LastIndex(from, "/"); i != -1 {
-				nick = from[i+1:]
-			}
-			// skip our own echo
-			if nick == s.Conn.Nick() {
-				continue
-			}
-			out <- Message{From: nick, Body: body}
 		}
 	}()
 	return out
@@ -119,26 +144,37 @@ func unescapeXML(s string) string {
 }
 
 type Session struct {
-	JID         string
-	RoomJID     string
+	JID        string
+	RoomJID    string
+	ICEServers []ICEServer
+	ServerAuth ServerAuthInfo
+	Conn       *xmpp.Conn
+
+	// locker для нижележащей группы полей. Все поля из этой группы инициализируются при получении новой jingle stanza session initiate
+	// Порядок локов: сначала bridgeMu, потом jingleMu. НЕ наоборот
+	jingleMu    sync.Mutex
 	SDP         string // remote SDP offer
-	ICEServers  []ICEServer
 	Candidates  []jingle.Candidate
 	DataChannel *jingle.DataChannel
 	AudioSSRC   []jingle.Source
 	VideoSSRC   []jingle.Source
 	ColibriWS   string // bridge WebSocket URL — use for sending EndpointMessage to other participants
-	ServerAuth  ServerAuthInfo
-	Conn        *xmpp.Conn
+	jingleSID   string
+	initiator   string
 
-	bridge     colibri.Bridge
-	bridgeMu   sync.Mutex
-	sctpDC     *webrtc.DataChannel
-	sctpReady  chan struct{}
+	// locker для нижележащей группы полей. Все поля связаны с bridge.
+	// Порядок локов: сначала bridgeMu, потом jingleMu. НЕ наоборот
+	bridgeMu  sync.Mutex
+	bridge    colibri.Bridge
+	sctpDC    *webrtc.DataChannel
+	sctpReady chan struct{}
+
 	room       string
-	jingleSID  string
-	initiator  string
 	httpClient *http.Client
+	debug      bool
+
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 // BridgeMessage is the type returned by the Bridge() channel — see internal/colibri.Message.
@@ -151,7 +187,12 @@ func (s *Session) RequestVideo(ctx context.Context, maxHeight int) error {
 	if err := s.OpenBridge(ctx); err != nil {
 		return err
 	}
-	return s.bridge.SendJSON(map[string]any{
+
+	s.bridgeMu.Lock()
+	bridge := s.bridge
+	s.bridgeMu.Unlock()
+
+	return bridge.SendJSON(map[string]any{
 		"colibriClass":       "ReceiverVideoConstraints",
 		"lastN":              -1,
 		"defaultConstraints": map[string]any{"maxHeight": maxHeight},
@@ -168,8 +209,13 @@ func (s *Session) OpenBridge(ctx context.Context) error {
 	if s.bridge != nil {
 		return nil
 	}
-	if s.ColibriWS != "" {
-		br, err := colibri.Dial(ctx, s.ColibriWS, s.httpClient)
+
+	s.jingleMu.Lock()
+	colibriWs := s.ColibriWS
+	s.jingleMu.Unlock()
+
+	if colibriWs != "" {
+		br, err := colibri.Dial(ctx, colibriWs, s.httpClient)
 		if err != nil {
 			return err
 		}
@@ -228,6 +274,13 @@ func (s *Session) WaitBridgeSCTP(ctx context.Context) error {
 
 	select {
 	case <-ready:
+		s.bridgeMu.Lock()
+		currentDC := s.sctpDC
+		s.bridgeMu.Unlock()
+
+		if currentDC != dc {
+			return fmt.Errorf("bridge changed while waiting")
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -358,13 +411,15 @@ func (s *Session) BridgeCanSend() bool {
 func (s *Session) Negotiator() *peer.Negotiator {
 	return &peer.Negotiator{
 		XMPP:         s.Conn,
-		JingleStanza: s.Conn.LastJingleStanza(),
+		JingleStanza: s.Conn.LastBridgeJingleStanza(),
 		RoomJID:      s.RoomJID,
 	}
 }
 
-// WaitJingleReinitiate blocks until Jicofo sends a NEW session-initiate (e.g. after
-// session-terminate with reason "moving" or "general-error"). Returns the raw stanza.
+// WaitJingleReinitiate blocks until Jicofo sends a NEW bridge session-initiate
+// (e.g. after session-terminate with reason "moving" or "general-error").
+// P2P session-initiate stanzas from other participants are ignored.
+// Returns the raw stanza.
 // Use this to drive a reconnect loop:
 //
 //	for {
@@ -375,16 +430,24 @@ func (s *Session) Negotiator() *peer.Negotiator {
 //	    if _, err := sess.WaitJingleReinitiate(ctx); err != nil { return }
 //	}
 func (s *Session) WaitJingleReinitiate(ctx context.Context) (string, error) {
-	return s.Conn.WaitJingle(ctx)
+	ji, err := s.Conn.WaitBridgeJingle(ctx)
+	if errors.Is(err, xmpp.ErrConnectionClosed) {
+		return "", ErrXmppConnectionClosed
+	}
+	if err != nil {
+		return "", err
+	}
+
+	return ji, nil
 }
 
 // OnReinitiate is the asynchronous version of WaitJingleReinitiate.
-// Spawns a goroutine that calls cb(rawStanza) on each new session-initiate.
-// Stops when ctx is cancelled or the session is closed.
+// Spawns a goroutine that calls cb(rawStanza) on each new Jicofo (bridge)
+// session-initiate. Stops when ctx is cancelled or the session is closed.
 func (s *Session) OnReinitiate(ctx context.Context, cb func(stanza string)) {
 	go func() {
 		for {
-			stanza, err := s.Conn.WaitJingle(ctx)
+			stanza, err := s.Conn.WaitBridgeJingle(ctx)
 			if err != nil {
 				return
 			}
@@ -393,11 +456,107 @@ func (s *Session) OnReinitiate(ctx context.Context, cb func(stanza string)) {
 	}()
 }
 
-// Endpoints returns the list of other participants currently in the MUC room
-// (their MUC nicks — typically first 8 chars of UUID). "focus" and self excluded.
+// Endpoints returns the map (participant id -> participant displayed name) of other participants currently in the MUC room
+// (their MUC ids — typically first 8 chars of UUID). "focus" and self excluded.
 // Useful for client-id-style unicast routing via BridgeSendRaw.
-func (s *Session) Endpoints() []string {
+func (s *Session) Endpoints() map[string]string {
 	return s.Conn.Occupants()
+}
+
+// JingleSource is a single RTP source announced in the jingle signalling
+// ("json-encoded-sources"). SSRC matches webrtc.TrackRemote.SSRC() — no
+// conversion needed at the call site. See JingleSources.
+type JingleSource struct {
+	SSRC webrtc.SSRC
+	Name string // "<endpoint-id>-a0" / "<endpoint-id>-v0"
+	Kind string // "audio" | "video"
+	MSID string
+}
+
+// JingleSourcesEvent is the parsed payload of one jingle source-add /
+// source-remove stanza, delivered to OnJingleSources callbacks.
+type JingleSourcesEvent struct {
+	Action  string // "source-add" | "source-remove"
+	Sources map[string][]JingleSource
+}
+
+// JingleSources returns a snapshot of the sources announced via jingle
+// signalling (session-initiate, source-add): endpoint id -> sources. The
+// endpoint id is the participant's MUC id — a key of Endpoints(). The JVB mix
+// streams ("jvb") are excluded; sources of participants who have left the
+// room are removed.
+func (s *Session) JingleSources() map[string][]JingleSource {
+	return convertJingleSources(s.Conn.Sources())
+}
+
+// SSRCOwners returns a snapshot of all announced sources as an
+// SSRC -> endpoint id map. The endpoint id is the participant's MUC id —
+// a key of Endpoints(); the caller combines the two maps to resolve a
+// display name.
+func (s *Session) SSRCOwners() map[webrtc.SSRC]string {
+	owners := s.Conn.SSRCOwners()
+	out := make(map[webrtc.SSRC]string, len(owners))
+	for ssrc, endpoint := range owners {
+		out[webrtc.SSRC(ssrc)] = endpoint
+	}
+	return out
+}
+
+// convertJingleSources lifts the internal uint32-keyed sources snapshot to
+// the public webrtc.SSRC-based type.
+func convertJingleSources(in map[string][]jingle.SourceInfo) map[string][]JingleSource {
+	out := make(map[string][]JingleSource, len(in))
+	for endpoint, list := range in {
+		sources := make([]JingleSource, len(list))
+		for i, src := range list {
+			sources[i] = JingleSource{
+				SSRC: webrtc.SSRC(src.SSRC),
+				Name: src.Name,
+				Kind: src.Kind,
+				MSID: src.MSID,
+			}
+		}
+		out[endpoint] = sources
+	}
+	return out
+}
+
+// OnJingleSources spawns a goroutine that calls cb with the parsed payload of
+// each jingle source-add / source-remove stanza of the current bridge
+// session. Use it to capture a participant's sources at announcement time —
+// before media arrives, and before a quick-leaving participant's sources are
+// removed from the JingleSources / SSRCOwners snapshots.
+//
+// Intended to be called once per session. cb runs in the library goroutine
+// and must not block: lagging events are dropped, not queued. The goroutine
+// stops when ctx is cancelled or the session is closed.
+func (s *Session) OnJingleSources(ctx context.Context, cb func(ev JingleSourcesEvent)) {
+	go func() {
+		events := s.Conn.SourceEvents()
+		connDone := s.Conn.Done()
+		for {
+			select {
+			case ev, ok := <-events:
+				if !ok {
+					return
+				}
+				cb(JingleSourcesEvent{Action: ev.Action, Sources: convertJingleSources(ev.Sources)})
+			case <-ctx.Done():
+				return
+			case <-s.closed:
+				return
+			case <-connDone:
+				return
+			}
+		}
+	}()
+}
+
+// IsKicked reports whether this session was kicked or banned from the
+// room, or the meeting was closed (the room was destroyed).
+// Once true, it stays true for the lifetime of the session.
+func (s *Session) IsKicked() bool {
+	return s.Conn.IsKicked()
 }
 
 // Rejoin leaves the MUC and rejoins immediately WITHOUT waiting for
@@ -413,18 +572,58 @@ func (s *Session) Rejoin(ctx context.Context, nick string) error {
 	s.bridgeMu.Unlock()
 
 	if err := s.Conn.LeaveMUCWait(s.room, 5*time.Second); err != nil {
-		log.Printf("j: rejoin leave-muc failed: %v (fire-and-forget)", err)
+		if s.debug {
+			log.Printf("j: rejoin leave-muc failed: %v (fire-and-forget)", err)
+		}
 		_ = s.Conn.LeaveMUC(s.room)
 		time.Sleep(200 * time.Millisecond)
-	} else {
+	} else if s.debug {
 		log.Printf("j: rejoin leave-muc ok for room %s", s.room)
 	}
 
 	if nick == "" {
 		nick = s.Conn.Nick()
 	}
-	log.Printf("j: rejoin joining room %s as %s", s.room, nick)
+	if s.debug {
+		log.Printf("j: rejoin joining room %s as %s", s.room, nick)
+	}
 	return s.Conn.JoinMUC(ctx, s.room, nick)
+}
+
+// ApplyInitiateJingle applies a new Jicofo (bridge) session-initiate stanza to
+// the session: refreshes SDP, candidates, SSRCs, colibri-ws URL and session
+// sid (as Join does at startup) and resets the bridge so OpenBridge dials the
+// new bridge. Use it in JoinMUC sessions (first session-initiate) and on
+// bridge switches. P2P session-initiate stanzas are rejected.
+func (s *Session) ApplyInitiateJingle(stanza string) error {
+	if !xmpp.IsSessionInitiate(stanza) {
+		return ErrNotSessionInitiate
+	}
+	if !xmpp.IsBridgeJingle(stanza) {
+		return ErrNotBridgeJingle
+	}
+
+	parsed := jingle.Parse(stanza)
+
+	s.jingleMu.Lock()
+	s.SDP = parsed.SDP
+	s.Candidates = parsed.Candidates
+	s.DataChannel = parsed.DataChannel
+	s.AudioSSRC = parsed.AudioSources
+	s.VideoSSRC = parsed.VideoSources
+	s.ColibriWS = parsed.ColibriWS
+	s.jingleSID = parsed.SID
+	s.initiator = parsed.Initiator
+	s.jingleMu.Unlock()
+
+	s.bridgeMu.Lock()
+	if s.bridge != nil {
+		_ = s.bridge.Close()
+	}
+	s.bridge, s.sctpDC, s.sctpReady = nil, nil, nil
+	s.bridgeMu.Unlock()
+
+	return nil
 }
 
 // LowLevel returns the underlying XMPP connection so callers can issue raw XMPP/Jingle stanzas.
@@ -447,7 +646,12 @@ func (s *Session) IceConfig() webrtc.Configuration {
 }
 
 func (s *Session) Accept(sdp string) error {
-	return s.Conn.SendSessionAccept(s.jingleSID, s.initiator, s.RoomJID, sdp)
+	s.jingleMu.Lock()
+	jingleSID := s.jingleSID
+	initator := s.initiator
+	s.jingleMu.Unlock()
+
+	return s.Conn.SendSessionAccept(jingleSID, initator, s.RoomJID, sdp)
 }
 
 func (s *Session) Chat(msg string) error {
@@ -463,6 +667,8 @@ func (s *Session) LowerHand() error {
 }
 
 func (s *Session) Close() error {
+	s.closeOnce.Do(func() { close(s.closed) })
+
 	s.bridgeMu.Lock()
 	if s.bridge != nil {
 		_ = s.bridge.Close()
@@ -488,10 +694,12 @@ func (s *Session) Close() error {
 			// reports with concrete handshake outcomes; then fall back to
 			// fire-and-forget + short grace so we don't regress hard if
 			// the server is wedged.
-			log.Printf("j: leave-muc handshake failed for room %s: %v (falling back to fire-and-forget)", s.room, err)
+			if s.debug {
+				log.Printf("j: leave-muc handshake failed for room %s: %v (falling back to fire-and-forget)", s.room, err)
+			}
 			_ = s.Conn.LeaveMUC(s.room)
 			time.Sleep(200 * time.Millisecond)
-		} else {
+		} else if s.debug {
 			log.Printf("j: leave-muc handshake ok for room %s", s.room)
 		}
 	}
@@ -537,6 +745,8 @@ func JoinMUC(ctx context.Context, cfg Config) (*Session, error) {
 		Conn:       conn,
 		room:       cfg.Room,
 		httpClient: httpClient,
+		debug:      cfg.Debug,
+		closed:     make(chan struct{}),
 	}, nil
 }
 
@@ -570,30 +780,28 @@ func Join(ctx context.Context, cfg Config) (*Session, error) {
 		return nil, fmt.Errorf("join muc: %w", err)
 	}
 
-	ji, err := conn.WaitJingle(ctx)
+	ji, err := conn.WaitBridgeJingle(ctx)
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("wait jingle: %w", err)
 	}
 
-	parsed := jingle.Parse(ji)
-
 	sess := &Session{
-		JID:         conn.JID(),
-		RoomJID:     fmt.Sprintf("%s@%s", cfg.Room, conn.MUCDomain()),
-		SDP:         parsed.SDP,
-		ICEServers:  convertICE(services),
-		Candidates:  parsed.Candidates,
-		DataChannel: parsed.DataChannel,
-		AudioSSRC:   parsed.AudioSources,
-		VideoSSRC:   parsed.VideoSources,
-		ColibriWS:   parsed.ColibriWS,
-		ServerAuth:  serverAuth,
-		Conn:        conn,
-		room:        cfg.Room,
-		jingleSID:   parsed.SID,
-		initiator:   parsed.Initiator,
-		httpClient:  httpClient,
+		JID:        conn.JID(),
+		RoomJID:    fmt.Sprintf("%s@%s", cfg.Room, conn.MUCDomain()),
+		ICEServers: convertICE(services),
+		ServerAuth: serverAuth,
+		Conn:       conn,
+		room:       cfg.Room,
+		httpClient: httpClient,
+		debug:      cfg.Debug,
+		closed:     make(chan struct{}),
+	}
+
+	err = sess.ApplyInitiateJingle(ji)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("apply initiate jingle: %w", err)
 	}
 
 	return sess, nil
