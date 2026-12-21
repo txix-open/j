@@ -595,6 +595,77 @@ func pumpPresence(
 	}
 }
 
+// SSRCChange is the sign of an SSRCEvent.
+type SSRCChange int
+
+const (
+	SSRCChangeUnknown SSRCChange = iota
+	SSRCChangeAdded
+	SSRCChangeRemoved
+)
+
+// SSRCEvent reports an announced RTP source becoming attributed (added) or
+// un-attributed (removed) to an endpoint. Owner is the participant's MUC id
+// — a key of Endpoints(). See SSRCOwners for the snapshot form.
+type SSRCEvent struct {
+	SSRC   webrtc.SSRC
+	Owner  string
+	Change SSRCChange
+}
+
+// OnSSRCOwners spawns a goroutine that calls cb for every source of jingle
+// source-add / source-remove stanzas: one event per source carrying its
+// owner endpoint id. Use it to track source attribution in real time —
+// the snapshot APIs keep only the current state. A bridge session-initiate
+// also surfaces its sources as added events. Intended to be called once per
+// session. cb runs in the library goroutine and must not block: lagging
+// events are dropped, not queued. The goroutine stops when ctx is cancelled,
+// the session is closed or the connection is closed.
+func (s *Session) OnSSRCOwners(ctx context.Context, cb func(ev SSRCEvent)) {
+	go pumpSSRCOwners(ctx, s.Conn.SourceEvents(), s.closed, s.Conn.Done(), cb)
+}
+
+func pumpSSRCOwners(
+	ctx context.Context, events <-chan jingle.SourceEvent, sessionClosed, connClosed <-chan struct{},
+	cb func(SSRCEvent),
+) {
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			for _, se := range ssrcOwnerEvents(ev) {
+				cb(se)
+			}
+		case <-ctx.Done():
+			return
+		case <-sessionClosed:
+			return
+		case <-connClosed:
+			return
+		}
+	}
+}
+
+func ssrcOwnerEvents(ev jingle.SourceEvent) []SSRCEvent {
+	change := SSRCChangeRemoved
+	if ev.Action == "source-add" {
+		change = SSRCChangeAdded
+	}
+	total := 0
+	for _, list := range ev.Sources {
+		total += len(list)
+	}
+	out := make([]SSRCEvent, 0, total)
+	for endpoint, list := range ev.Sources {
+		for _, src := range list {
+			out = append(out, SSRCEvent{SSRC: webrtc.SSRC(src.SSRC), Owner: endpoint, Change: change})
+		}
+	}
+	return out
+}
+
 // IsKicked reports whether this session was kicked or banned from the
 // room, or the meeting was closed (the room was destroyed).
 // Once true, it stays true for the lifetime of the session.
