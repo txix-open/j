@@ -244,3 +244,4 @@ go.work.sum
 
 tmp/
 AGENTS.md
+.scratch/

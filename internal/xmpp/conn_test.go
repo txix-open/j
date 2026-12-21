@@ -10,8 +10,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/txix-open/j/internal/jingle"
 )
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
@@ -76,21 +74,17 @@ func (m *mockTransport) drain() []string {
 }
 
 func newTestConn(mt *mockTransport) *Conn {
-	return &Conn{
-		tr:            mt,
-		host:          "test.example.com",
-		room:          "testroom",
-		mucDomain:     "conference.test.example.com",
-		xmppDomain:    "test.example.com",
-		nick:          "testnick",
-		occupants:     make(map[string]string),
-		stanzas:       make(chan string, 64),
-		bridgeJingles: make(chan string, 8),
-		sources:       make(map[string][]jingle.SourceInfo),
-		sourceEvents:  make(chan jingle.SourceEvent, 16),
-		closed:        make(chan struct{}),
-		iqWaiters:     make(map[string]chan string),
+	c := &Conn{
+		tr:         mt,
+		host:       "test.example.com",
+		room:       "testroom",
+		mucDomain:  "conference.test.example.com",
+		xmppDomain: "test.example.com",
+		nick:       "testnick",
 	}
+	c.initMutableState()
+
+	return c
 }
 
 // --- Config parsing tests ---

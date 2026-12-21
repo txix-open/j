@@ -198,20 +198,14 @@ func Dial(
 	ws.SetReadLimit(1 << 20)
 
 	c := &Conn{
-		tr:            &wsTransport{ws: ws},
-		host:          host,
-		room:          room,
-		mucDomain:     cfg.mucDomain,
-		xmppDomain:    cfg.xmppDomain,
-		debug:         debug,
-		occupants:     make(map[string]string),
-		stanzas:       make(chan string, 64),
-		bridgeJingles: make(chan string, 8),
-		sources:       make(map[string][]jingle.SourceInfo),
-		sourceEvents:  make(chan jingle.SourceEvent, 16),
-		closed:        make(chan struct{}),
-		iqWaiters:     make(map[string]chan string),
+		tr:         &wsTransport{ws: ws},
+		host:       host,
+		room:       room,
+		mucDomain:  cfg.mucDomain,
+		xmppDomain: cfg.xmppDomain,
+		debug:      debug,
 	}
+	c.initMutableState()
 
 	c.lastRecv.Store(time.Now().UnixNano())
 
@@ -223,6 +217,18 @@ func Dial(
 	go c.readLoop()
 	go c.keepaliveLoop()
 	return c, httpClient, nil
+}
+
+// initMutableState builds the per-connection mutable state shared by all
+// transports and test setups.
+func (c *Conn) initMutableState() {
+	c.occupants = make(map[string]string)
+	c.stanzas = make(chan string, 64)
+	c.bridgeJingles = make(chan string, 8)
+	c.sources = make(map[string][]jingle.SourceInfo)
+	c.sourceEvents = make(chan jingle.SourceEvent, 16)
+	c.closed = make(chan struct{})
+	c.iqWaiters = make(map[string]chan string)
 }
 
 func selectHTTPClient(client *http.Client, insecure bool) *http.Client {
@@ -1642,21 +1648,15 @@ func dialBOSH(
 	}
 
 	c := &Conn{
-		tr:            bt,
-		host:          host,
-		room:          room,
-		mucDomain:     cfg.mucDomain,
-		xmppDomain:    cfg.xmppDomain,
-		debug:         debug,
-		bosh:          true,
-		occupants:     make(map[string]string),
-		stanzas:       make(chan string, 64),
-		bridgeJingles: make(chan string, 8),
-		sources:       make(map[string][]jingle.SourceInfo),
-		sourceEvents:  make(chan jingle.SourceEvent, 16),
-		closed:        make(chan struct{}),
-		iqWaiters:     make(map[string]chan string),
+		tr:         bt,
+		host:       host,
+		room:       room,
+		mucDomain:  cfg.mucDomain,
+		xmppDomain: cfg.xmppDomain,
+		debug:      debug,
+		bosh:       true,
 	}
+	c.initMutableState()
 
 	c.lastRecv.Store(time.Now().UnixNano())
 
