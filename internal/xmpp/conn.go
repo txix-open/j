@@ -229,7 +229,7 @@ func (c *Conn) initMutableState() {
 	c.stanzas = make(chan string, 64)
 	c.bridgeJingles = make(chan string, 8)
 	c.sources = make(map[string][]jingle.SourceInfo)
-	c.sourceEvents = make(chan jingle.SourceEvent, 16)
+	c.sourceEvents = make(chan jingle.SourceEvent, 64)
 	c.presenceEvents = make(chan PresenceEvent, 64)
 	c.closed = make(chan struct{})
 	c.iqWaiters = make(map[string]chan string)
@@ -798,6 +798,12 @@ func (c *Conn) trackSourceChange(msg string) {
 	}
 	c.occMu.Unlock()
 
+	c.emitSourceEvent(action, sources)
+}
+
+// emitSourceEvent delivers a source event, dropping it with a debug log when
+// the buffer is full so the read loop never blocks.
+func (c *Conn) emitSourceEvent(action string, sources map[string][]jingle.SourceInfo) {
 	select {
 	case c.sourceEvents <- jingle.SourceEvent{Action: action, Sources: sources}:
 	default:
@@ -808,9 +814,8 @@ func (c *Conn) trackSourceChange(msg string) {
 }
 
 // applyInitiateSources merges the sources announced in a Jicofo (bridge)
-// session-initiate into the sources map. No SourceEvent is delivered: the map
-// is visible through the snapshot accessors, and bridge switches are already
-// surfaced via WaitBridgeJingle / OnReinitiate.
+// session-initiate into the sources map and emits a source-add event
+// carrying them. P2P session-initiates never reach this function.
 func (c *Conn) applyInitiateSources(stanza string) {
 	sources, err := jingle.ParseJSONSources(stanza)
 	if err != nil {
@@ -829,6 +834,8 @@ func (c *Conn) applyInitiateSources(stanza string) {
 		c.sources[endpoint] = mergeSources(c.sources[endpoint], list)
 	}
 	c.occMu.Unlock()
+
+	c.emitSourceEvent("source-add", sources)
 }
 
 // lastBridgeSID returns the sid of the last received Jicofo (bridge)
