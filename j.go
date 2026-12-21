@@ -552,6 +552,49 @@ func (s *Session) OnJingleSources(ctx context.Context, cb func(ev JingleSourcesE
 	}()
 }
 
+// PresenceEvent reports a participant entering or leaving the MUC room.
+// Self and "focus" never produce events. See xmpp.PresenceEvent.
+type PresenceEvent = xmpp.PresenceEvent
+
+// PresenceChange is the sign of a PresenceEvent.
+type PresenceChange = xmpp.PresenceChange
+
+const (
+	PresenceChangeJoined = xmpp.PresenceChangeJoined
+	PresenceChangeLeft   = xmpp.PresenceChangeLeft
+)
+
+// OnPresence spawns a goroutine that calls cb for each participant
+// joined/left presence event. A nickname change re-emits joined; consumers
+// are idempotent by participant id. Intended to be called once per session.
+// cb runs in the library goroutine and must not block: lagging events are
+// dropped, not queued. The goroutine stops when ctx is cancelled, the
+// session is closed or the connection is closed.
+func (s *Session) OnPresence(ctx context.Context, cb func(ev PresenceEvent)) {
+	go pumpPresence(ctx, s.Conn.PresenceEvents(), s.closed, s.Conn.Done(), cb)
+}
+
+func pumpPresence(
+	ctx context.Context, events <-chan PresenceEvent, sessionClosed, connClosed <-chan struct{},
+	cb func(PresenceEvent),
+) {
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			cb(ev)
+		case <-ctx.Done():
+			return
+		case <-sessionClosed:
+			return
+		case <-connClosed:
+			return
+		}
+	}
+}
+
 // IsKicked reports whether this session was kicked or banned from the
 // room, or the meeting was closed (the room was destroyed).
 // Once true, it stays true for the lifetime of the session.

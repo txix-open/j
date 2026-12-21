@@ -85,8 +85,11 @@ type Conn struct {
 	// sourceEvents delivers parsed jingle source-add / source-remove events of
 	// the current bridge session (consumed by j.Session.OnJingleSources).
 	sourceEvents chan jingle.SourceEvent
-	closed       chan struct{}
-	closeOnce    sync.Once
+	// presenceEvents delivers participant joined/left events (consumed by
+	// j.Session.OnPresence); self and "focus" are excluded.
+	presenceEvents chan PresenceEvent
+	closed         chan struct{}
+	closeOnce      sync.Once
 	// lastRecv is the unix-nano time of the last stanza read off the wire.
 	// Death logs report the silence gap before a break to tell a
 	// server-initiated shutdown from an idle-timeout kill.
@@ -227,6 +230,7 @@ func (c *Conn) initMutableState() {
 	c.bridgeJingles = make(chan string, 8)
 	c.sources = make(map[string][]jingle.SourceInfo)
 	c.sourceEvents = make(chan jingle.SourceEvent, 16)
+	c.presenceEvents = make(chan PresenceEvent, 64)
 	c.closed = make(chan struct{})
 	c.iqWaiters = make(map[string]chan string)
 }
@@ -408,6 +412,10 @@ func (c *Conn) Stanzas() <-chan string { return c.stanzas }
 // SourceEvents returns the channel of parsed jingle source-add / source-remove
 // events of the current bridge session.
 func (c *Conn) SourceEvents() <-chan jingle.SourceEvent { return c.sourceEvents }
+
+// PresenceEvents returns the channel of participant joined/left presence
+// events. Self and "focus" never produce events.
+func (c *Conn) PresenceEvents() <-chan PresenceEvent { return c.presenceEvents }
 
 // Done reports when the underlying connection is closed.
 func (c *Conn) Done() <-chan struct{} { return c.closed }
@@ -671,8 +679,27 @@ func (c *Conn) readLoop() {
 	}
 }
 
+type PresenceChange int
+
+const (
+	PresenceChangeUnknown PresenceChange = iota
+	PresenceChangeJoined
+	PresenceChangeLeft
+)
+
+// PresenceEvent reports a participant entering (joined) or leaving (left)
+// the MUC room. Nick is the displayed name at the time of the event; for
+// a left it is the last seen one.
+type PresenceEvent struct {
+	Participant string
+	Nick        string
+	Change      PresenceChange
+}
+
 // trackPresence updates the occupants map from a <presence> stanza.
 // Available → add, type="unavailable" → remove. Skips self and "focus".
+// Emits a joined event on every available stanza (a nick change re-emits
+// joined) and a left event only on the present → removed transition.
 func (c *Conn) trackPresence(msg string) {
 	from := extractXMLAttr(msg, "from")
 	if from == "" {
@@ -693,13 +720,34 @@ func (c *Conn) trackPresence(msg string) {
 	}
 
 	c.occMu.Lock()
-	defer c.occMu.Unlock()
+	var (
+		ev   PresenceEvent
+		emit bool
+	)
 	if strings.Contains(msg, `type='unavailable'`) || strings.Contains(msg, `type="unavailable"`) {
+		if nick, ok := c.occupants[occupantId]; ok {
+			ev = PresenceEvent{Participant: occupantId, Nick: nick, Change: PresenceChangeLeft}
+			emit = true
+		}
 		delete(c.occupants, occupantId)
 		delete(c.sources, occupantId)
 	} else {
 		nick := extractNick(msg)
 		c.occupants[occupantId] = nick
+		ev = PresenceEvent{Participant: occupantId, Nick: nick, Change: PresenceChangeJoined}
+		emit = true
+	}
+	c.occMu.Unlock()
+
+	if !emit {
+		return
+	}
+	select {
+	case c.presenceEvents <- ev:
+	default:
+		if c.debug {
+			fmt.Fprintf(os.Stderr, "[xmpp] dropping presence event: presenceEvents full\n")
+		}
 	}
 }
 
