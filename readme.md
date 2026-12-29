@@ -28,12 +28,13 @@ No hardcoded addresses/rooms — everything is user-supplied.
 - **Receiving video**: `RequestVideo(ctx, maxHeight)` — sends `ReceiverVideoConstraints` via bridge channel (without this JVB will NOT forward video!)
 - **Plan B detection**: `Negotiator.Accept` detects Plan B offers, `peer.IsPlanBError(err)` for handling
 - `source-add` / `source-remove` / `transport-info` / `session-terminate` helpers
+- **Track labelling: SSRC → participant** — `JingleSources()` / `SSRCOwners()` / `OnJingleSources` from jingle `json-encoded-sources`
 - **Bridge channel with two transports** (selected automatically based on what server offers):
   - **colibri-ws** (modern, default for new deployments) — WebSocket to JVB
   - **SCTP datachannel** (legacy, used by older Jitsi deployments) — pion DataChannel to JVB
   - Both share the same `colibri.Bridge` interface — broadcast/unicast `EndpointMessage`, **raw bytes** via base64
 - Groupchat, raise/lower hand, leave
-- Low-level XMPP API (`Send(rawXML)`, `SendJingle`, `NextID`, `LastJingleStanza`)
+- Low-level XMPP API (`Send(rawXML)`, `SendJingle`, `NextID`, `LastBridgeJingleStanza`)
 - `-insecure` flag to skip TLS verification (handy for self-signed certs in testing)
 - CLI with 6 modes for testing and benchmarking
 
@@ -301,6 +302,15 @@ for {
 
 CLI `-media` does this automatically.
 
+### P2P jingle stanzas
+
+In rooms with real Jitsi clients, other participants' P2P `session-initiate`
+stanzas also arrive in the MUC. `j` acks them but ignores them: only the
+Jicofo session (marked with `<bridge-session xmlns="http://jitsi.org/protocol/focus">`)
+drives the Jingle flow — `WaitBridgeJingle`, `WaitJingleReinitiate`,
+`LastBridgeJingleStanza`, `ApplyInitiateJingle`. P2P stanzas remain visible
+via `Session.Messages()`.
+
 ### Late tracks: source-add
 
 If you add a track **after** session-accept:
@@ -313,6 +323,31 @@ neg.SendSourceAddFromSDP(sdp)      // → <jingle action="source-add"> to Jicofo
 
 If the track is added **before** Accept — it's included in session-accept SDP automatically, source-add is not needed (otherwise Jicofo returns `SSRC is already used`).
 
+### Track labelling: SSRC → participant
+
+Other participants' sources arrive in jingle signalling: `source-add` (and
+`session-initiate`) stanzas carry a `<json-message>` with
+`{"sources": {"<MUC id>": [...]}}` (the `json-encoded-sources` extension; on
+installations without it the map stays empty). The library parses it and keeps
+a live map:
+
+```go
+// endpoint id -> sources (simulcast: several SSRCs per participant)
+sources := sess.JingleSources()
+
+// SSRC -> endpoint id — direct lookup inside OnTrack
+if ep := sess.SSRCOwners()[tr.SSRC()]; ep != "" {
+    name := sess.Endpoints()[ep]
+}
+```
+
+- Endpoint id is the participant's MUC id — a key of `Endpoints()`.
+- JVB mix streams (the `"jvb"` key) are NOT in the map — they are not participants.
+- A participant leaving the room removes their sources from the map.
+- `sess.OnJingleSources(ctx, cb)` — callback with the **parsed** payload of each
+  source-add / source-remove stanza. Use it for transient participants (joined,
+  spoke, left before the next polling of the snapshots).
+
 ### Low-level XMPP
 
 ```go
@@ -320,7 +355,7 @@ xc := sess.LowLevel()                // *xmpp.Conn
 xc.Send(`<message …>…</message>`)    // any stanza with xmlns="jabber:client"
 xc.SendJingle(to, "transport-info", sid, initiator, innerXML)
 id := xc.NextID()                    // monotonic id for IQ
-stanza := xc.LastJingleStanza()      // raw <iq><jingle action="session-initiate"…/></iq>
+stanza := xc.LastBridgeJingleStanza() // last Jicofo (bridge) session-initiate <iq>
 ```
 
 ## CLI
